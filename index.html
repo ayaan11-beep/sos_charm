@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SOS Charm – phone link</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; background: #111; color: #eee; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: #999; font-size: 13px; margin-bottom: 16px; }
+  .card { background: #1d1d1d; border-radius: 12px; padding: 14px; margin-bottom: 12px; }
+  label { display: block; font-size: 13px; color: #aaa; margin: 8px 0 4px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #333; background: #111; color: #eee; font-size: 15px; }
+  button { width: 100%; padding: 14px; border-radius: 10px; border: 0; font-size: 16px; margin-top: 10px; background: #2d6cdf; color: #fff; }
+  button.secondary { background: #333; }
+  #status { font-size: 18px; font-weight: 600; }
+  .ok { color: #5fd07a; } .bad { color: #ff6b6b; } .warn { color: #f0c04a; }
+  #log { font-family: monospace; font-size: 12px; white-space: pre-wrap; max-height: 260px; overflow-y: auto; color: #bbb; }
+</style>
+</head>
+<body>
+<h1>SOS Charm – phone link</h1>
+<div class="sub">Keep this page open and the screen on while carrying the keychain.</div>
+
+<div class="card">
+  <div id="status" class="bad">Keychain not connected</div>
+  <button id="connectBtn">Connect keychain</button>
+</div>
+
+<div class="card">
+  <label for="name">Your name (shown in the alert)</label>
+  <input id="name" placeholder="Priya">
+  <label for="topic">Secret alert topic (contacts subscribe to this in the ntfy app)</label>
+  <input id="topic">
+  <button class="secondary" id="saveBtn">Save settings</button>
+  <button class="secondary" id="testBtn">Send test alert to contacts</button>
+</div>
+
+<div class="card"><div id="log"></div></div>
+
+<script>
+// ---- Must match the keychain firmware ----
+const SERVICE_UUID = '8f3a0001-5c2b-4d7e-9a61-2b7c4e9d1f00';
+const EVENT_UUID   = '8f3a0002-5c2b-4d7e-9a61-2b7c4e9d1f00';
+const REPLY_UUID   = '8f3a0003-5c2b-4d7e-9a61-2b7c4e9d1f00';
+
+const $ = id => document.getElementById(id);
+let device = null, replyChar = null, wakeLock = null;
+const handled = {};   // sosId -> 'working' | 'sent' | 'failed'
+
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  $('log').textContent = `[${t}] ${msg}\n` + $('log').textContent;
+}
+function setStatus(text, cls) { $('status').textContent = text; $('status').className = cls; }
+
+// ---- Settings (stored only on this phone) ----
+function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function load(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+function randomTopic() {
+  const chars = 'abcdefghijkmnpqrstuvwxyz23456789';
+  let s = 'sos-';
+  const r = crypto.getRandomValues(new Uint8Array(16));
+  r.forEach(b => s += chars[b % chars.length]);
+  return s;
+}
+$('name').value = load('sosName') || '';
+$('topic').value = load('sosTopic') || randomTopic();
+$('saveBtn').onclick = () => {
+  store('sosName', $('name').value.trim());
+  store('sosTopic', $('topic').value.trim());
+  log('Settings saved.');
+};
+
+// ---- Send a push alert through ntfy. Returns true ONLY if the server accepted it. ----
+async function pushAlert(title, message, clickUrl) {
+  const topic = $('topic').value.trim();
+  if (topic.length < 12) { log('ERROR: topic missing or too short.'); return false; }
+  const body = { topic, title, message, priority: 5, tags: ['rotating_light'] };
+  if (clickUrl) body.click = clickUrl;
+  try {
+    // Plain-text JSON to the root URL: no extra headers, so no CORS preflight.
+    const res = await fetch('https://ntfy.sh/', { method: 'POST', body: JSON.stringify(body) });
+    if (!res.ok) { log(`ntfy rejected the alert (HTTP ${res.status}).`); return false; }
+    const data = await res.json();
+    if (!data.id) { log('ntfy reply had no message id: NOT counted as sent.'); return false; }
+    log(`Alert accepted by ntfy (id ${data.id}).`);
+    return true;
+  } catch (e) {
+    log('Could not reach ntfy: ' + e.message);
+    return false;
+  }
+}
+
+// ---- Location from this phone ----
+function getLocation() {
+  return new Promise(resolve => {
+    if (!navigator.geolocation) return resolve(null);
+    navigator.geolocation.getCurrentPosition(
+      p => resolve(p.coords),
+      e => { log('Location error: ' + e.message); resolve(null); },
+      { enableHighAccuracy: true, timeout: 12000, maximumAge: 60000 });
+  });
+}
+
+// ---- Reply to the keychain ----
+async function reply(text) {
+  if (!replyChar) return;
+  try { await replyChar.writeValue(new TextEncoder().encode(text)); log('-> keychain: ' + text); }
+  catch (e) { log('Could not reply to keychain: ' + e.message); }
+}
+
+// ---- Handle an event from the keychain ----
+async function handleEvent(text) {
+  log('<- keychain: ' + text);
+  const [type, idStr] = text.split(':');
+  const id = idStr || '0';
+
+  if (type === 'SOS') {
+    if (handled[id] === 'sent') return reply('SENT:' + id);   // already done: just re-confirm
+    if (handled[id] === 'working') return;
+    handled[id] = 'working';
+    await reply('GOT:' + id);
+    await reply('LOC:SEARCH:' + id);
+    setStatus('SOS! Getting location…', 'bad');
+
+    const c = await getLocation();
+    const name = $('name').value.trim() || 'Your contact';
+    let msg, mapUrl = null;
+    if (c) {
+      mapUrl = `https://maps.google.com/?q=${c.latitude.toFixed(6)},${c.longitude.toFixed(6)}`;
+      msg = `${name} pressed SOS and may be in danger.\nLocation (±${Math.round(c.accuracy)} m): ${mapUrl}\nTime: ${new Date().toLocaleString()}`;
+      await reply('LOC:FIX:' + id);
+    } else {
+      msg = `${name} pressed SOS and may be in danger.\nLocation could not be found. Call her now.\nTime: ${new Date().toLocaleString()}`;
+      await reply('LOC:NONE:' + id);
+    }
+    setStatus('SOS! Sending alert…', 'bad');
+    const ok = await pushAlert(`SOS from ${name}`, msg, mapUrl);
+    handled[id] = ok ? 'sent' : 'failed';
+    await reply((ok ? 'SENT:' : 'FAIL:') + id);
+    setStatus(ok ? 'SOS alert SENT' : 'SOS alert FAILED – keychain will retry', ok ? 'ok' : 'bad');
+  }
+
+  if (type === 'CANCEL') {
+    const name = $('name').value.trim() || 'Your contact';
+    const ok = await pushAlert(`${name} cancelled SOS`, `${name} cancelled the SOS from the keychain.`, null);
+    setStatus(ok ? 'SOS cancelled, contacts told' : 'SOS cancelled (follow-up failed)', ok ? 'ok' : 'warn');
+  }
+}
+
+// ---- Bluetooth connection ----
+async function connect() {
+  if (!navigator.bluetooth) {
+    log('This browser has no Web Bluetooth. Use Chrome on Android, or Bluefy on iPhone.');
+    return;
+  }
+  try {
+    if (!device) {
+      device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE_UUID] }] });
+      device.addEventListener('gattserverdisconnected', onDisconnected);
+    }
+    setStatus('Connecting…', 'warn');
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    const eventChar = await service.getCharacteristic(EVENT_UUID);
+    replyChar = await service.getCharacteristic(REPLY_UUID);
+    eventChar.addEventListener('characteristicvaluechanged',
+      e => handleEvent(new TextDecoder().decode(e.target.value)));
+    await eventChar.startNotifications();
+    setStatus('Keychain connected', 'ok');
+    log('Connected to ' + (device.name || 'keychain'));
+    // Catch an SOS that happened while we were disconnected
+    const current = new TextDecoder().decode(await eventChar.readValue());
+    if (current.startsWith('SOS')) handleEvent(current);
+    keepScreenOn();
+  } catch (e) {
+    log('Connect failed: ' + e.message);
+    setStatus('Keychain not connected', 'bad');
+  }
+}
+
+function onDisconnected() {
+  replyChar = null;
+  setStatus('Keychain disconnected – reconnecting…', 'bad');
+  log('Disconnected. Retrying in 3 s.');
+  setTimeout(connect, 3000);
+}
+
+async function keepScreenOn() {
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); }
+  catch (e) { log('Could not keep screen on: keep it awake manually.'); }
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && device) keepScreenOn();
+});
+
+$('connectBtn').onclick = connect;
+$('testBtn').onclick = async () => {
+  const name = $('name').value.trim() || 'Your contact';
+  const ok = await pushAlert(`TEST from ${name}`, 'This is only a test of the SOS keychain.', null);
+  log(ok ? 'Test alert sent.' : 'Test alert FAILED.');
+};
+log('Ready. Save your name and topic, then tap Connect keychain.');
+</script>
+</body>
+</html>
